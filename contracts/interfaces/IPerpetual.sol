@@ -221,6 +221,13 @@ interface IPerpetual {
         returns (int256 equity);
 
     /**
+     * @notice Batch pricing rules this implementation enforces. 2: fills in one
+     * regular batch may carry different prices. Implementations without this
+     * function enforce one uniform price per batch (version 1).
+     */
+    function batchPricingVersion() external pure returns (uint256);
+
+    /**
      * @notice Returns true if trading is allowed for this market else false
      */
     function isTradingAllowed() external view returns (bool);

@@ -13,7 +13,6 @@ says when.
 
     forge build
     FOUNDRY_PROFILE=forwarder forge build contracts/MinimalForwarder.sol
-    FOUNDRY_PROFILE=deployed-2026-08-06 forge build
     FOUNDRY_PROFILE=deployed-2026-07-18 forge build
     python3 scripts/verify-mainnet.py
 
@@ -30,7 +29,7 @@ from collections import defaultdict
 SCOPE_URL = 'https://docs.mnx.fi/security/mainnet-scope.json'
 MARKETS_URL = 'https://api.app.mnx.fi/v0/markets?include_unlaunched=true'
 RPC_URL = 'https://mainnet.megaeth.com/rpc'
-BUILD_DIRS = ('out', 'out-forwarder', 'out-2026-08-06', 'out-2026-07-18')
+BUILD_DIRS = ('out', 'out-forwarder', 'out-2026-07-18')
 IMPLEMENTATION_SLOT = (
     '0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc'
 )

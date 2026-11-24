@@ -22,12 +22,7 @@ optimizer_runs = 150
 out = "out-forwarder"
 cache_path = "cache-forwarder"
 
-# Older builds still deployed on mainnet; see deployed-builds/README.md.
-[profile.deployed-2026-08-06]
-src = "deployed-builds/2026-08-06/contracts"
-out = "out-2026-08-06"
-cache_path = "cache-2026-08-06"
-
+# Older build still deployed on mainnet; see deployed-builds/README.md.
 [profile.deployed-2026-07-18]
 src = "deployed-builds/2026-07-18/contracts"
 out = "out-2026-07-18"

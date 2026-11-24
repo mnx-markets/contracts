@@ -527,25 +527,29 @@ contract IsolatedTrader is
       );
     }
 
+    // Every fill's price must lie inside the oracle band (the market take
+    // bound on both sides): oracle * (1 - mtbShort) <= price <=
+    // oracle * (1 + mtbLong), or the binary equivalents. Order A and order B
+    // are on opposite sides (checked in _verifyTradeRequest), so checking each
+    // order against the bound of its own side checks both edges exactly once.
+    // This holds for limit and market orders alike and whichever side the
+    // batch made maker or taker: a signed limit is never a license to fill
+    // outside the band. Each edge blames the order it protects (the buyer for
+    // the upper edge, the seller for the lower), with the existing revert
+    // messages; a limit order A outside the band now reverts where it passed. Forced liquidation orders are market orders and were already
+    // held to their side's edge; the other edge now binds their counterparty.
     IEvaluator(evaluator).verifyMarketTakeBoundChecks(
       tradeData.fill.price,
       price,
       _isBuy(tradeData.orderB),
       taker
     );
-
-    // Order B always receives the historical taker-side protection above.
-    // Order A normally relies on its signed limit, but a signed zero-price
-    // market order has no limit and needs the same direction-aware oracle
-    // bound regardless of how the batch assigned maker/taker roles.
-    if (orderAWasMarketOrder) {
-      IEvaluator(evaluator).verifyMarketTakeBoundChecks(
-        tradeData.fill.price,
-        price,
-        _isBuy(tradeData.orderA),
-        maker
-      );
-    }
+    IEvaluator(evaluator).verifyMarketTakeBoundChecks(
+      tradeData.fill.price,
+      price,
+      _isBuy(tradeData.orderA),
+      maker
+    );
 
     // Audit #61: whitelist entries are discounts only. The
     // effective rate is min(customFee, current default), so an entry stored
@@ -1179,8 +1183,8 @@ contract IsolatedTrader is
    * a stop must fill, and a symmetric window would block it.
    *
    * #49's oracle-relative take bound still caps the fill price in the order's
-   * adverse direction when it is order B or a zero-price order A; a limit
-   * order A relies on its own signed limit price instead.
+   * adverse direction, for order A and order B, limit or market alike; a
+   * limit order is also held to its own signed limit price.
    *
    * Revert codes:
    *   'P81' — unknown/reserved triggerCondition value. Values above

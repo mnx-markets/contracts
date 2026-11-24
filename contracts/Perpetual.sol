@@ -182,6 +182,16 @@ contract Perpetual is
 
   /// @notice Emitted once per user per batch with aggregated trade data
   /// @dev Minimal payload for gas efficiency - per-order breakdown stored off-chain
+  /// @param price this account's volume-weighted average fill price over its
+  ///        regular fills in the batch: sum(price * quantity) / sum(quantity),
+  ///        rounded down. Since batch pricing version 2 a batch carries no
+  ///        single clearing price; each fill has its own price, checked only by
+  ///        the per-fill rules (signed limit, tick, min/max price, market take
+  ///        bound, margin). When every fill of the account has one price, as in
+  ///        every batch before version 2, the average is exactly that price, so
+  ///        uniform batches emit the same value as before. The average of a
+  ///        multi-price batch may fall off the tick grid. Per-fill prices are in
+  ///        IsolatedTrader's OrderFill events.
   /// @param firstFillIsLong direction of this user's FIRST fill in the batch, and
   ///        nothing more. It is deliberately NOT net traded direction and NOT
   ///        final position direction: a user with fills on both sides of the same
@@ -197,7 +207,7 @@ contract Perpetual is
     int256 totalPnl, // Total realized PnL
     int256 fundsFlow, // Net margin flow (positive = user pays, negative = user receives)
     int256 marginDelta, // Net position margin change
-    uint128 price, // Batch clearing price
+    uint128 price, // This account's volume-weighted average fill price
     bool firstFillIsLong // Direction of this user's first fill only
   );
 
@@ -208,6 +218,16 @@ contract Perpetual is
     address indexed account,
     bytes32 indexed orderHash,
     int256 fundsFlow
+  );
+
+  /// @notice Emitted next to each ForcedBookLiquidationFill, with the quantity
+  ///         and price of that fill. A separate event, so that
+  ///         ForcedBookLiquidationFill keeps its signature.
+  event ForcedBookLiquidationFillPrice(
+    address indexed account,
+    bytes32 indexed orderHash,
+    uint256 quantity,
+    uint256 price
   );
 
   /// @notice Emitted when a position of account is updated
@@ -434,7 +454,7 @@ contract Perpetual is
     int256 totalPnl;
     int256 fundsFlow;
     int256 marginDelta;
-    uint128 price; // Batch clearing price (same for all trades)
+    uint256 notional; // sum(price * quantity) over the fills, unscaled (e36)
     bool firstFillIsLong; // Direction of this trader's first fill in the batch only
     bool hasActivity; // Whether this trader participated in the batch
   }
@@ -471,6 +491,8 @@ contract Perpetual is
   bytes32 internal constant LIQUIDATION_TRADER_FLAG = bytes32(uint256(2));
   bytes32 internal constant ADL_TRADER_FLAG = bytes32(uint256(3));
   bytes32 internal constant DUAL_LIQUIDATION_TRADER_FLAG = bytes32(uint256(4));
+  /// @dev See batchPricingVersion(). Later releases carry it forward or raise it.
+  uint256 internal constant BATCH_PRICING_VERSION = 2;
 
   /// @notice 2-slot packed per-account position + funding state (replaces positionBalances + localIndexes)
   mapping(address => Types.PackedAccountState) internal packedAccounts;
@@ -1169,15 +1191,20 @@ contract Perpetual is
     // For regular batches (flag 1), including book-liquidation fills (per-fill
     // flags 2 and 4), accumulate per-user data and emit aggregated events.
     // For ADL batches (flag 3), emit per-trade TradeExecuted events.
+    // Batch pricing version 2: fills in one batch may carry different prices.
+    // There is no batch-wide price check (the former 'P39' uniform clearing
+    // price); each fill is held only to its own checks in IsolatedTrader and
+    // Evaluator (signed limit, tick, min/max price, and the market take bound
+    // on both edges for every fill, maker or taker) and to the account-state
+    // checks below (P34). Fills on the same side may differ in price. An
+    // operator can therefore open an account and force-close it at different
+    // prices in one batch (audit L2, operator trust): the loss is bounded by
+    // the band, open at the upper edge and close at the lower, plus fees.
     bool isRegularTrade = traderFlags == NORMAL_TRADER_FLAG;
-    // First regular fill's price, then the price every later regular fill in
-    // this batch must match ('P39' — the uniform clearing price invariant).
-    bool hasClearingPrice = false;
     // True once any fill's PER-FILL flags came back pure normal (neither side
     // forced). Known only after each fill executes, so it accumulates across
     // the loop and the witnessed-bankruptcy gate tests it after the loop.
     bool hasPureNormalFill = false;
-    uint128 clearingPrice = 0;
     bool[] memory liquidationMarginBypass = new bool[](_accounts.length);
 
     // Create per-account accumulators for batch event aggregation (regular trades only)
@@ -1233,15 +1260,6 @@ contract Perpetual is
       }
       if (isDualBookLiquidation) {
         liquidationMarginBypass[_trades[i].makerIndex] = true;
-      }
-
-      if (isRegularTrade) {
-        if (!hasClearingPrice) {
-          hasClearingPrice = true;
-          clearingPrice = tradeResult.price;
-        } else {
-          require(tradeResult.price == clearingPrice, 'P39');
-        }
       }
 
       feePoolAccruedAmt += tradeResult.makerFee + tradeResult.takerFee;
@@ -1326,12 +1344,24 @@ contract Perpetual is
           tradeResult.makerHash,
           tradeResult.makerFundsFlow
         );
+        emit ForcedBookLiquidationFillPrice(
+          maker,
+          tradeResult.makerHash,
+          tradeResult.tradeQuantity,
+          tradeResult.price
+        );
       }
       if (isBookLiquidationTaker || isDualBookLiquidation) {
         emit ForcedBookLiquidationFill(
           taker,
           tradeResult.takerHash,
           tradeResult.takerFundsFlow
+        );
+        emit ForcedBookLiquidationFillPrice(
+          taker,
+          tradeResult.takerHash,
+          tradeResult.tradeQuantity,
+          tradeResult.price
         );
       }
 
@@ -1444,7 +1474,7 @@ contract Perpetual is
             accumulators[i].totalPnl,
             accumulators[i].fundsFlow,
             accumulators[i].marginDelta,
-            accumulators[i].price,
+            _averageFillPrice(accumulators[i]),
             accumulators[i].firstFillIsLong
           );
         }
@@ -3766,6 +3796,19 @@ contract Perpetual is
   }
 
   /**
+   * @notice Batch pricing rules this implementation enforces, so the off-chain
+   * planner can tell upgraded markets from older ones. An implementation
+   * without this function (calls revert) requires one uniform price per
+   * regular batch ('P39'), i.e. version 1.
+   * @return 2: fills in one regular batch may carry different prices, each held
+   * only to its own per-fill checks; BatchTradeExecuted.price is the account's
+   * volume-weighted average fill price.
+   */
+  function batchPricingVersion() external pure override returns (uint256) {
+    return BATCH_PRICING_VERSION;
+  }
+
+  /**
    * Returns true if trading is allowed for this market else false
    */
   function isTradingAllowed() external view override returns (bool) {
@@ -5180,7 +5223,7 @@ contract Perpetual is
    * @param pnl Realized PnL for this side
    * @param fundsFlow Margin flow for this side
    * @param marginDelta Position margin change for this side
-   * @param price Trade price (uniform clearing price)
+   * @param price This fill's price
    * @param fillIsLong Whether THIS fill's side is long for this account
    */
   function _accumulateTradeResult(
@@ -5200,7 +5243,7 @@ contract Perpetual is
     acc.totalPnl += pnl;
     acc.fundsFlow += fundsFlow;
     acc.marginDelta += marginDelta;
-    acc.price = price; // Same for all trades in batch (uniform clearing price)
+    acc.notional += uint256(price) * uint256(quantity);
     // Deliberately first-fill-only: later fills, including ones on the opposite
     // side, do not revise it. See BatchTradeExecuted's NatSpec.
     if (!acc.hasActivity) {
@@ -5208,6 +5251,19 @@ contract Perpetual is
     }
     acc.hasActivity = true;
     accumulators[accountIndex] = acc;
+  }
+
+  /**
+   * @dev Volume-weighted average of an account's fill prices in the batch,
+   * rounded down; see BatchTradeExecuted. Exact when every fill has one price.
+   */
+  function _averageFillPrice(
+    TraderAccumulator memory acc
+  ) internal pure returns (uint128) {
+    if (acc.totalQuantity == 0) {
+      return 0;
+    }
+    return uint128(acc.notional / uint256(acc.totalQuantity));
   }
 
   /**
